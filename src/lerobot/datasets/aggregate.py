@@ -649,3 +649,29 @@ def finalize_aggregation(aggr_meta, all_metadata):
     logging.info("write stats")
     aggr_meta.stats = aggregate_stats([m.stats for m in all_metadata])
     write_stats(aggr_meta.stats, aggr_meta.root)
+
+    logging.info("fix episodes self-referential file pointers")
+    fix_episodes_metadata_pointers(aggr_meta.root)
+
+
+def fix_episodes_metadata_pointers(aggr_root: Path):
+    """Rewrites the self-referential ``meta/episodes`` pointers to match physical files.
+
+    Each episode row stores ``meta/episodes/chunk_index`` and ``meta/episodes/file_index``
+    that must point to the physical parquet file the row actually resides in. During
+    aggregation, multiple source metadata files are concatenated into a single
+    destination file, so the source-relative indices become invalid. This pass walks the
+    physical files on disk and stamps each row with its actual location, keeping the
+    pointers consistent (which is required to re-merge an aggregated dataset later).
+
+    Args:
+        aggr_root: Root path of the aggregated dataset.
+    """
+    episodes_dir = aggr_root / "meta/episodes"
+    for path in sorted(episodes_dir.rglob("file-*.parquet")):
+        chunk_index = int(path.parent.name.split("-")[1])
+        file_index = int(path.stem.split("-")[1])
+        df = pd.read_parquet(path)
+        df["meta/episodes/chunk_index"] = chunk_index
+        df["meta/episodes/file_index"] = file_index
+        df.to_parquet(path)
