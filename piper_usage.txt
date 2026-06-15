@@ -1,9 +1,16 @@
+""机器人连接""
+
 #设置比特率等：
 sudo ip link set can0 type can bitrate 1000000
 sudo ip link set can0 up
 #查看can连接
 ip link show can0
 python test_piper.py
+
+
+source .venv/bin/active
+lerobot-find-cameras
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=1280,height=720,pixelformat=H264
 
 #piper数据采集的时候要注意一定要按钮是常亮的
 #在replay数据的时候按钮一定要是灭的
@@ -20,6 +27,11 @@ python -m lerobot.scripts.lerobot_collect \
   --dataset.single_task="pick_and_place" \
   --dataset.push_to_hub=false \
   --display_data=true
+
+python -m lerobot.scripts.lerobot_collect   --robot.type=piper   --robot.can_name=can0   --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }'   --teleop.type=piper_teach   --teleop.can_name=can0   --teleop.teach_mode=button   --dataset.repo_id=0512/locate_25ep_level1   --dataset.num_episodes=25   --dataset.single_task="locate"   --dataset.push_to_hub=false   --display_data=true
+
+python -m lerobot.scripts.lerobot_edit_dataset   --repo_id 0512/locate_75ep_merged   --operation.type merge   --operation.repo_ids "['0512/locate_25ep_bright','0512/locate_25ep_level1','0512/locate_25ep_level2']"
+
 
 lerobot-replay \
   --robot.type=piper \
@@ -59,4 +71,7 @@ python -m lerobot.scripts.lerobot_wrist_calib verify \
   --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1920, height: 1080, fps: 30} }' \
   --camera_key=wrist \
   --backend=ecc --ecc_motion=euclidean
+  
+  #RTC inference
+  python examples/rtc/eval_with_real_robot.py   --robot.type=piper   --robot.can_name=can0   --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video1", width: 1280, height: 720, fps: 30} }'   --policy.path=/home/why/cys/lerobot/outputs/train/2026-06-01/23-43-19_flow_matching/checkpoints/200000/pretrained_model   --policy.device=cuda   --policy.num_inference_steps=25   --policy.solver_type=dopri5   --policy.n_action_steps=64   --rtc.enabled=true   --rtc.execution_horizon=32   --rtc.max_guidance_weight=100.0   --action_queue_size_to_get_new_actions=40   --dataset.repo_id=0528/eval_pick_pingu_rtc   --dataset.num_episodes=10   --dataset.single_task=pick_place   --dataset.push_to_hub=false   --dataset.episode_time_s=100000   --dataset.fps=30   --image_transforms.resize_to=[224,224]   --display_data=true
 

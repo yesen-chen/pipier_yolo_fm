@@ -15,7 +15,7 @@
 # limitations under the License.
 
 """
-Async inference script with optional RTC for action chunking policies on real robots.
+Async inference with optional RTC, dataset recording, and Rerun display on real robots.
 
 Supports:
 - SmolVLA, Pi0, Pi0.5 (with or without RTC)
@@ -23,54 +23,42 @@ Supports:
 - Diffusion Policy (without RTC, async only)
 
 Usage:
-    # Flow Matching with RTC
-    python examples/rtc/eval_with_real_robot.py \
-        --policy.path=/path/to/fm/pretrained_model \
-        --policy.device=cuda \
-        --rtc.enabled=true \
-        --rtc.execution_horizon=20 \
-        --robot.type=so101_follower \
-        --robot.port=/dev/ttyACM0 \
-        --robot.id=my_follower_arm \
-        --robot.cameras="{front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30}, wrist: {type: opencv, index_or_path: /dev/video2, width: 640, height: 480, fps: 30}}" \
-        --task="pick_doll_place" \
-        --duration=120
-
-    # Flow Matching / Diffusion without RTC (pure async)
-    python examples/rtc/eval_with_real_robot.py \
-        --policy.path=/path/to/pretrained_model \
-        --policy.device=cuda \
-        --rtc.enabled=false \
-        --robot.type=so101_follower \
-        --robot.port=/dev/ttyACM0 \
-        --robot.id=my_follower_arm \
-        --robot.cameras="{front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30}, wrist: {type: opencv, index_or_path: /dev/video2, width: 640, height: 480, fps: 30}}" \
-        --task="pick_doll_place" \
-        --duration=120
-
-    # SmolVLA with RTC
-    python examples/rtc/eval_with_real_robot.py \
-        --policy.path=helper2424/smolvla_check_rtc_last3 \
-        --policy.device=mps \
-        --rtc.enabled=true \
-        --rtc.execution_horizon=20 \
-        --robot.type=so100_follower \
-        --robot.port=/dev/tty.usbmodem58FA0834591 \
-        --robot.id=so100_follower \
-        --robot.cameras="{ gripper: {type: opencv, index_or_path: 1, width: 640, height: 480, fps: 30}, front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
-        --task="Move green small object into the purple platform" \
-        --duration=120
+    # Piper + Flow Matching + RTC + dataset recording + Rerun display
+    python examples/rtc/eval_with_real_robot.py \\
+        --robot.type=piper \\
+        --robot.can_name=can0 \\
+        --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video1", width: 1280, height: 720, fps: 30} }' \\
+        --policy.path=/path/to/fm/pretrained_model \\
+        --policy.device=cuda \\
+        --policy.num_inference_steps=25 \\
+        --policy.solver_type=dopri5 \\
+        --policy.n_action_steps=32 \\
+        --rtc.enabled=true \\
+        --rtc.execution_horizon=32 \\
+        --rtc.max_guidance_weight=20.0 \\
+        --action_queue_size_to_get_new_actions=40 \\
+        --dataset.repo_id=0528/eval_pick_pingu_rtc \\
+        --dataset.num_episodes=10 \\
+        --dataset.single_task=pick_place \\
+        --dataset.push_to_hub=false \\
+        --dataset.episode_time_s=100000 \\
+        --dataset.fps=30 \\
+        --image_transforms.resize_to=[224,224] \\
+        --display_data=true
 """
 
 import logging
 import math
+import shutil
 import sys
+import tempfile
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from pprint import pformat
 from threading import Event, Lock, Thread
 
-import numpy as np
 import torch
 from torch import Tensor
 
@@ -79,29 +67,46 @@ from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraCon
 from lerobot.configs import parser
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import RTCAttentionSchedule
-from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.datasets.image_writer import safe_stop_image_writer
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.pipeline_features import aggregate_pipeline_dataset_features, create_initial_features
+from lerobot.datasets.utils import build_dataset_frame, combine_feature_dicts, hw_to_dataset_features
+from lerobot.datasets.video_utils import VideoEncodingManager
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 from lerobot.policies.rtc.action_queue import ActionQueue
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.rtc.latency_tracker import LatencyTracker
-from lerobot.processor import InferenceImageTransformProcessorStep
-from lerobot.processor.factory import (
-    make_default_robot_action_processor,
-    make_default_robot_observation_processor,
-)
-from lerobot.rl.process import ProcessSignalHandler
+from lerobot.processor import InferenceImageTransformProcessorStep, make_default_processors
+from lerobot.processor.rename_processor import rename_stats
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
     bi_so_follower,
     koch_follower,
+    piper,
     so_follower,
 )
 from lerobot.robots.utils import make_robot_from_config
-from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
+from lerobot.scripts.lerobot_infer import (
+    DatasetRecordConfig,
+    InferenceImageTransformConfig,
+    _load_training_dataset_features_for_inference,
+    _load_training_dataset_stats_for_inference,
+    _validate_inference_feature_alignment,
+    move_to_initial_position,
+    parse_initial_position,
+)
+from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STR
+from lerobot.utils.control_utils import (
+    init_keyboard_listener,
+    is_headless,
+    sanity_check_dataset_name,
+    sanity_check_dataset_robot_compatibility,
+)
 from lerobot.utils.hub import HubMixin
 from lerobot.utils.robot_utils import precise_sleep
-from lerobot.utils.utils import init_logging
+from lerobot.utils.utils import get_safe_torch_device, init_logging, log_say
+from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 POLICIES_WITH_QUEUES = ["flow_matching", "diffusion"]
 RTC_NATIVE_POLICIES = ["smolvla", "pi05", "pi0"]
@@ -110,112 +115,42 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def parse_initial_position(position_str: str | None) -> list[float] | None:
-    """Parse initial position string like '[-5.71, -99.32, 99.64, 75.61, -45.98, 2.03]' to list of floats."""
-    if position_str is None:
-        return None
-    position_str = position_str.strip()
-    if position_str.startswith("["):
-        position_str = position_str[1:]
-    if position_str.endswith("]"):
-        position_str = position_str[:-1]
-    try:
-        return [float(x.strip()) for x in position_str.split(",")]
-    except ValueError as e:
-        logger.error(f"Failed to parse initial position: {e}")
-        return None
-
-
-def move_to_initial_position(
-    robot: Robot,
-    target_position: list[float],
-    duration_s: float = 3.0,
-    fps: int = 30,
-):
-    """Smoothly move the robot to the target position using cosine interpolation."""
-    logger.info(f"Moving to initial position: {target_position}")
-
-    obs = robot.get_observation()
-
-    if hasattr(robot, "action_features"):
-        motor_names = list(robot.action_features.keys())
-    else:
-        motor_names = sorted([k for k in obs if ".pos" in k])
-
-    if not motor_names:
-        logger.warning("Could not find motor names, skipping move to initial position")
-        return
-
-    current_position = []
-    for name in motor_names:
-        if name in obs:
-            current_position.append(float(obs[name]))
-        else:
-            logger.warning(f"Motor {name} not found in observation")
-            return
-
-    current_position = np.array(current_position)
-    target_position_arr = np.array(target_position)
-
-    if len(current_position) != len(target_position_arr):
-        logger.error(
-            f"Position dimension mismatch: current has {len(current_position)} joints, "
-            f"target has {len(target_position_arr)} joints. Motor names: {motor_names}"
-        )
-        return
-
-    logger.info(f"Motor names: {motor_names}")
-    logger.info(f"Current position: {current_position}")
-    logger.info(f"Target position: {target_position_arr}")
-
-    num_steps = int(duration_s * fps)
-    for step in range(num_steps):
-        t = (step + 1) / num_steps
-        t_smooth = 0.5 * (1 - np.cos(np.pi * t))
-        interpolated = current_position + t_smooth * (target_position_arr - current_position)
-
-        action = {}
-        for i, name in enumerate(motor_names):
-            action[name] = float(interpolated[i])
-        robot.send_action(action)
-        precise_sleep(1.0 / fps)
-
-    logger.info("Reached initial position")
-
-
 class RobotWrapper:
+    """Thread-safe robot wrapper for concurrent observation reads and action sends."""
+
     def __init__(self, robot: Robot):
         self.robot = robot
         self.lock = Lock()
 
-    def get_observation(self) -> dict[str, Tensor]:
+    def get_observation(self) -> dict:
         with self.lock:
             return self.robot.get_observation()
 
-    def send_action(self, action: Tensor):
+    def send_action(self, action):
         with self.lock:
-            self.robot.send_action(action)
+            return self.robot.send_action(action)
 
-    def observation_features(self) -> list[str]:
-        with self.lock:
-            return self.robot.observation_features
+    @property
+    def observation_features(self):
+        return self.robot.observation_features
 
-    def action_features(self) -> list[str]:
-        with self.lock:
-            return self.robot.action_features
+    @property
+    def action_features(self):
+        return self.robot.action_features
+
+    @property
+    def name(self):
+        return self.robot.name
 
 
 @dataclass
 class RTCDemoConfig(HubMixin):
-    """Configuration for RTC demo with action chunking policies and real robots."""
+    """Configuration for RTC inference with dataset recording on real robots."""
 
-    # Policy configuration
+    robot: RobotConfig
+    dataset: DatasetRecordConfig
     policy: PreTrainedConfig | None = None
 
-    # Robot configuration
-    robot: RobotConfig | None = None
-
-    # RTC configuration
     rtc: RTCConfig = field(
         default_factory=lambda: RTCConfig(
             execution_horizon=40,
@@ -224,63 +159,39 @@ class RTCDemoConfig(HubMixin):
         )
     )
 
-    # Demo parameters
-    duration: float = 30.0  # Duration to run the demo (seconds)
-    fps: float = 30.0  # Action execution frequency (Hz)
-
-    # Compute device
-    device: str | None = None  # Device to run on (cuda, cpu, auto)
-
-    # Get new actions horizon. The amount of executed steps after which will be requested new actions.
-    # It should be higher than inference delay + execution horizon.
     action_queue_size_to_get_new_actions: int = 24
+    device: str | None = None
+    policy_training_dataset_root: str | Path | None = None
+    image_transforms: InferenceImageTransformConfig = field(default_factory=InferenceImageTransformConfig)
 
-    # Task to execute
-    task: str = field(default="", metadata={"help": "Task to execute"})
-
-    # Image transforms for inference (to match training preprocessing)
-    center_crop_to_square: bool = field(
-        default=False,
-        metadata={"help": "Center crop images to square before resizing"},
-    )
-    resize_to: str | None = field(
-        default=None,
-        metadata={"help": "Resize images to [H,W], e.g. '[240,320]'"},
-    )
-
-    # Initial position for the robot before starting (list of joint positions as string)
-    initial_position: str | None = field(
-        default=None,
-        metadata={"help": "Initial joint positions, e.g. '[-5.71, -99.32, 99.64, 75.61, -45.98, 2.03]'"},
-    )
+    initial_position: str | None = None
     move_to_initial_time_s: float = 3.0
 
-    # Torch compile configuration
-    use_torch_compile: bool = field(
-        default=False,
-        metadata={"help": "Use torch.compile for faster inference (PyTorch 2.0+)"},
-    )
+    display_data: bool = False
+    display_ip: str | None = None
+    display_port: int | None = None
+    display_compressed_images: bool = False
+    play_sounds: bool = True
+    resume: bool = False
+    log_latency: bool = False
 
-    torch_compile_backend: str = field(
-        default="inductor",
-        metadata={"help": "Backend for torch.compile (inductor, aot_eager, cudagraphs)"},
-    )
+    use_torch_compile: bool = False
+    torch_compile_backend: str = "inductor"
+    torch_compile_mode: str = "default"
+    torch_compile_disable_cudagraphs: bool = True
 
-    torch_compile_mode: str = field(
-        default="default",
-        metadata={"help": "Compilation mode (default, reduce-overhead, max-autotune)"},
+    # Legacy CLI aliases (mapped to dataset / image_transforms in __post_init__)
+    task: str | None = field(default=None, metadata={"help": "Deprecated: use --dataset.single_task"})
+    duration: float | None = field(default=None, metadata={"help": "Deprecated: use --dataset.episode_time_s"})
+    fps: float | None = field(default=None, metadata={"help": "Deprecated: use --dataset.fps"})
+    center_crop_to_square: bool = field(
+        default=False, metadata={"help": "Deprecated: use --image_transforms.center_crop_to_square"}
     )
-
-    torch_compile_disable_cudagraphs: bool = field(
-        default=True,
-        metadata={
-            "help": "Disable CUDA graphs in torch.compile. Required due to in-place tensor "
-            "operations in denoising loop (x_t += dt * v_t) which cause tensor aliasing issues."
-        },
+    resize_to: str | None = field(
+        default=None, metadata={"help": "Deprecated: use --image_transforms.resize_to, e.g. '[224,224]'"}
     )
 
     def __post_init__(self):
-        # HACK: We parse again the cli args here to get the pretrained path if there was one.
         policy_path = parser.get_path_arg("policy")
         if policy_path:
             cli_overrides = parser.get_cli_overrides("policy")
@@ -289,26 +200,30 @@ class RTCDemoConfig(HubMixin):
         else:
             raise ValueError("Policy path is required")
 
-        # Validate that robot configuration is provided
         if self.robot is None:
             raise ValueError("Robot configuration must be provided")
 
+        # Legacy CLI compatibility
+        if self.task:
+            self.dataset.single_task = self.task
+        if self.duration is not None:
+            self.dataset.episode_time_s = self.duration
+        if self.fps is not None:
+            self.dataset.fps = int(self.fps)
+        if self.center_crop_to_square:
+            self.image_transforms.center_crop_to_square = True
+        if self.resize_to is not None and self.image_transforms.resize_to is None:
+            resize_str = self.resize_to.strip().strip("[]")
+            parts = [int(x.strip()) for x in resize_str.split(",")]
+            self.image_transforms.resize_to = tuple(parts) if len(parts) == 2 else parts[0]
+
     @classmethod
     def __get_path_fields__(cls) -> list[str]:
-        """This enables the parser to load config from the policy using `--policy.path=local/dir`"""
         return ["policy"]
 
 
-def is_image_key(k: str) -> bool:
-    return k.startswith(OBS_IMAGES)
-
-
 def _prepare_obs_for_queue_policy(batch: dict[str, Tensor], policy) -> dict[str, Tensor]:
-    """Prepare observation and populate internal queues for FM/Diffusion policies.
-
-    These policies' predict_action_chunk reads from self._queues, so we must
-    stack images and call populate_queues before calling predict_action_chunk.
-    """
+    """Populate internal observation queues for FM/Diffusion policies."""
     from lerobot.policies.utils import populate_queues
 
     if ACTION in batch:
@@ -317,7 +232,7 @@ def _prepare_obs_for_queue_policy(batch: dict[str, Tensor], policy) -> dict[str,
     if policy.config.image_features:
         batch = dict(batch)
         images = [batch[key] for key in policy.config.image_features]
-        batch[OBS_IMAGES] = torch.stack(images, dim=1)  # (B, n_cameras, C, H, W)
+        batch[OBS_IMAGES] = torch.stack(images, dim=1)
 
     policy._queues = populate_queues(policy._queues, batch)
     return batch
@@ -327,61 +242,36 @@ def get_actions(
     policy,
     robot: RobotWrapper,
     robot_observation_processor,
+    preprocessor,
+    postprocessor,
     action_queue: ActionQueue,
     shutdown_event: Event,
+    episode_active: Event,
     cfg: RTCDemoConfig,
 ):
-    """Thread function to request action chunks from the policy.
-
-    Supports SmolVLA/Pi0/Pi05 (native RTC) and FM/Diffusion (queue-based) policies.
-    """
+    """Background thread: run RTC policy inference and fill the action queue."""
     try:
-        logger.info("[GET_ACTIONS] Starting get actions thread")
+        logger.info("[GET_ACTIONS] Thread started")
 
         latency_tracker = LatencyTracker()
-        fps = cfg.fps
+        fps = cfg.dataset.fps
         time_per_chunk = 1.0 / fps
         policy_name = policy.name
+        policy_device = get_safe_torch_device(policy.config.device)
+        task = cfg.dataset.single_task
 
-        dataset_features = hw_to_dataset_features(robot.observation_features(), "observation")
-        policy_device = policy.config.device
-
-        logger.info(f"[GET_ACTIONS] Loading preprocessor/postprocessor from {cfg.policy.pretrained_path}")
-
-        preprocessor, postprocessor = make_pre_post_processors(
-            policy_cfg=cfg.policy,
-            pretrained_path=cfg.policy.pretrained_path,
-            dataset_stats=None,
-            preprocessor_overrides={
-                "device_processor": {"device": cfg.policy.device},
-            },
-        )
-
-        if cfg.center_crop_to_square or cfg.resize_to is not None:
-            resize_to_val = None
-            if cfg.resize_to is not None:
-                resize_str = cfg.resize_to.strip().strip("[]")
-                resize_to_val = tuple(int(x.strip()) for x in resize_str.split(","))
-            image_transform_step = InferenceImageTransformProcessorStep(
-                center_crop_to_square=cfg.center_crop_to_square,
-                resize_to=resize_to_val,
-            )
-            preprocessor.steps.insert(0, image_transform_step)
-            logger.info(
-                f"[GET_ACTIONS] Added InferenceImageTransformProcessorStep: "
-                f"center_crop={cfg.center_crop_to_square}, resize_to={resize_to_val}"
-            )
-
-        logger.info("[GET_ACTIONS] Preprocessor/postprocessor loaded successfully with embedded stats")
+        dataset_features = hw_to_dataset_features(robot.observation_features, "observation")
 
         get_actions_threshold = cfg.action_queue_size_to_get_new_actions
-
         if not cfg.rtc.enabled:
             get_actions_threshold = 0
 
         needs_queue_populate = policy_name in POLICIES_WITH_QUEUES
 
         while not shutdown_event.is_set():
+            if not episode_active.wait(timeout=0.05):
+                continue
+
             if action_queue.qsize() <= get_actions_threshold:
                 current_time = time.perf_counter()
                 action_index_before_inference = action_queue.get_action_index()
@@ -391,11 +281,10 @@ def get_actions(
                 inference_delay = math.ceil(inference_latency / time_per_chunk)
 
                 obs = robot.get_observation()
-
                 obs_processed = robot_observation_processor(obs)
 
                 obs_with_policy_features = build_dataset_frame(
-                    dataset_features, obs_processed, prefix="observation"
+                    dataset_features, obs_processed, prefix=OBS_STR
                 )
 
                 for name in obs_with_policy_features:
@@ -410,20 +299,14 @@ def get_actions(
                     obs_with_policy_features[name] = obs_with_policy_features[name].unsqueeze(0)
                     obs_with_policy_features[name] = obs_with_policy_features[name].to(policy_device)
 
-                obs_with_policy_features["task"] = [cfg.task]
-                obs_with_policy_features["robot_type"] = (
-                    robot.robot.name if hasattr(robot.robot, "name") else ""
-                )
+                obs_with_policy_features["task"] = [task]
+                obs_with_policy_features["robot_type"] = robot.name
 
                 preprocessed_obs = preprocessor(obs_with_policy_features)
 
-                # FM/Diffusion: must populate internal _queues before predict_action_chunk
                 if needs_queue_populate:
                     preprocessed_obs = _prepare_obs_for_queue_policy(preprocessed_obs, policy)
 
-                # RTC needs torch.autograd.grad inside denoise_step, which
-                # requires enable_grad() to work. inference_mode() cannot be
-                # overridden by enable_grad(), so fall back to no_grad().
                 grad_ctx = torch.no_grad() if cfg.rtc.enabled else torch.inference_mode()
                 with grad_ctx:
                     actions = policy.predict_action_chunk(
@@ -433,9 +316,7 @@ def get_actions(
                     )
 
                 original_actions = actions.squeeze(0).clone()
-
-                postprocessed_actions = postprocessor(actions)
-                postprocessed_actions = postprocessed_actions.squeeze(0)
+                postprocessed_actions = postprocessor(actions).squeeze(0)
 
                 new_latency = time.perf_counter() - current_time
                 new_delay = math.ceil(new_latency / time_per_chunk)
@@ -451,26 +332,23 @@ def get_actions(
                         logger.warning(
                             f"[GET_ACTIONS] RTC MISCONFIGURED: execution_horizon={cfg.rtc.execution_horizon} "
                             f"<= inference_delay={new_delay}. "
-                            f"RTC guidance covers new_chunk[0:{cfg.rtc.execution_horizon}] but robot executes "
-                            f"from new_chunk[{new_delay}] — the guided region is entirely skipped! "
                             f"Set execution_horizon > {new_delay} to fix violent jerking."
                         )
 
-                logger.info(f"merge_before{action_queue.qsize()}")
                 action_queue.merge(
                     original_actions, postprocessed_actions, new_delay, action_index_before_inference
                 )
 
                 logger.info(
-                    f"[GET_ACTIONS] Inference {new_latency*1000:.0f}ms | "
+                    f"[GET_ACTIONS] Inference {new_latency * 1000:.0f}ms | "
                     f"delay={new_delay} | queue={action_queue.qsize()}"
                 )
             else:
                 time.sleep(0.01)
 
-        logger.info("[GET_ACTIONS] get actions thread shutting down")
+        logger.info("[GET_ACTIONS] Thread shutting down")
     except Exception as e:
-        logger.error(f"[GET_ACTIONS] Fatal exception in get_actions thread: {e}")
+        logger.error(f"[GET_ACTIONS] Fatal exception: {e}")
         logger.error(traceback.format_exc())
         sys.exit(1)
 
@@ -478,244 +356,446 @@ def get_actions(
 def actor_control(
     robot: RobotWrapper,
     robot_action_processor,
+    robot_observation_processor,
     action_queue: ActionQueue,
+    dataset: LeRobotDataset,
+    task: str,
+    fps: float,
     shutdown_event: Event,
+    episode_active: Event,
+    events: dict,
     cfg: RTCDemoConfig,
+    display_data: bool = False,
+    display_compressed_images: bool = False,
 ):
-    """Thread function to execute actions on the robot.
-
-    Args:
-        robot: The robot instance
-        action_queue: Queue to get actions from
-        shutdown_event: Event to signal shutdown
-        cfg: Demo configuration
-    """
+    """Execution thread: dequeue actions, send to robot, record dataset frames, and display."""
     try:
-        logger.info("[ACTOR] Starting actor thread")
-
+        logger.info("[ACTOR] Thread started")
         action_count = 0
-        action_interval = 1.0 / cfg.fps
+        action_interval = 1.0 / fps
+        action_features = list(robot.action_features.keys())
+        last_action_dict: dict | None = None
 
         while not shutdown_event.is_set():
+            if not episode_active.is_set():
+                time.sleep(0.01)
+                continue
+
+            if events["exit_early"]:
+                events["exit_early"] = False
+                episode_active.clear()
+                break
+
             start_time = time.perf_counter()
 
-            # Try to get an action from the queue with timeout
+            obs = robot.get_observation()
+            obs_processed = robot_observation_processor(obs)
             action = action_queue.get()
 
             if action is not None:
                 action = action.cpu()
-                action_dict = {key: action[i].item() for i, key in enumerate(robot.action_features())}
-                action_processed = robot_action_processor((action_dict, None))
-                robot.send_action(action_processed)
+                action_dict = {key: action[i].item() for i, key in enumerate(action_features)}
+                last_action_dict = action_dict
+            elif last_action_dict is not None:
+                action_dict = last_action_dict
+                logger.debug("[ACTOR] Queue empty – repeating last action")
+            else:
+                dt_s = time.perf_counter() - start_time
+                time.sleep(max(0, (action_interval - dt_s) - 0.001))
+                continue
 
-                action_count += 1
+            action_processed = robot_action_processor((action_dict, obs))
+            robot.send_action(action_processed)
+            action_count += 1
+
+            if dataset is not None and episode_active.is_set():
+                obs_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
+                action_frame = build_dataset_frame(dataset.features, action_dict, prefix=ACTION)
+                frame = {**obs_frame, **action_frame, "task": task}
+                dataset.add_frame(frame)
+
+            if display_data:
+                log_rerun_data(
+                    observation=obs_processed,
+                    action=action_dict,
+                    compress_images=display_compressed_images,
+                )
+
+            if cfg.log_latency:
+                loop_dt = time.perf_counter() - start_time
+                logger.info(f"[ACTOR] loop_dt={loop_dt * 1000:.1f}ms  queue={action_queue.qsize()}")
 
             dt_s = time.perf_counter() - start_time
             time.sleep(max(0, (action_interval - dt_s) - 0.001))
 
-        logger.info(f"[ACTOR] Actor thread shutting down. Total actions executed: {action_count}")
+        logger.info(f"[ACTOR] Thread shutting down. Total actions executed: {action_count}")
     except Exception as e:
-        logger.error(f"[ACTOR] Fatal exception in actor_control thread: {e}")
+        logger.error(f"[ACTOR] Fatal exception: {e}")
         logger.error(traceback.format_exc())
         sys.exit(1)
 
 
 def _apply_torch_compile(policy, cfg: RTCDemoConfig):
-    """Apply torch.compile to the policy's predict_action_chunk method.
-
-    Args:
-        policy: Policy instance to compile
-        cfg: Configuration containing torch compile settings
-
-    Returns:
-        Policy with compiled predict_action_chunk method
-    """
-
-    # PI models handle their own compilation
-    if policy.type == "pi05" or policy.type == "pi0":
+    if policy.type in ("pi05", "pi0"):
         return policy
 
     try:
-        # Check if torch.compile is available (PyTorch 2.0+)
         if not hasattr(torch, "compile"):
-            logger.warning(
-                f"torch.compile is not available. Requires PyTorch 2.0+. "
-                f"Current version: {torch.__version__}. Skipping compilation."
-            )
+            logger.warning(f"torch.compile unavailable (PyTorch {torch.__version__}). Skipping.")
             return policy
 
-        logger.info("Applying torch.compile to predict_action_chunk...")
-        logger.info(f"  Backend: {cfg.torch_compile_backend}")
-        logger.info(f"  Mode: {cfg.torch_compile_mode}")
-        logger.info(f"  Disable CUDA graphs: {cfg.torch_compile_disable_cudagraphs}")
-
-        # Compile the predict_action_chunk method
-        # - CUDA graphs disabled to prevent tensor aliasing from in-place ops (x_t += dt * v_t)
         compile_kwargs = {
             "backend": cfg.torch_compile_backend,
             "mode": cfg.torch_compile_mode,
         }
-
-        # Disable CUDA graphs if requested (prevents tensor aliasing issues)
         if cfg.torch_compile_disable_cudagraphs:
             compile_kwargs["options"] = {"triton.cudagraphs": False}
 
-        original_method = policy.predict_action_chunk
-        compiled_method = torch.compile(original_method, **compile_kwargs)
-        policy.predict_action_chunk = compiled_method
-        logger.info("✓ Successfully compiled predict_action_chunk")
-
+        policy.predict_action_chunk = torch.compile(policy.predict_action_chunk, **compile_kwargs)
+        logger.info("Compiled predict_action_chunk with torch.compile")
     except Exception as e:
         logger.error(f"Failed to apply torch.compile: {e}")
-        logger.warning("Continuing without torch.compile")
 
     return policy
 
 
-@parser.wrap()
-def demo_cli(cfg: RTCDemoConfig):
-    """Main entry point for RTC demo with draccus configuration."""
-
-    # Initialize logging
-    init_logging()
-
-    logger.info(f"Using device: {cfg.device}")
-
-    # Setup signal handler for graceful shutdown
-    signal_handler = ProcessSignalHandler(use_threads=True, display_pid=False)
-    shutdown_event = signal_handler.shutdown_event
-
-    policy = None
-    robot = None
-    get_actions_thread = None
-    actor_thread = None
-
+def _load_policy(cfg: RTCDemoConfig):
     policy_class = get_policy_class(cfg.policy.type)
-
-    # Load config and set compile_model for pi0/pi05 models
     config = PreTrainedConfig.from_pretrained(cfg.policy.pretrained_path)
 
-    if cfg.policy.type == "pi05" or cfg.policy.type == "pi0":
+    if cfg.policy.type in ("pi05", "pi0"):
         config.compile_model = cfg.use_torch_compile
 
     if config.use_peft:
         from peft import PeftConfig, PeftModel
 
-        peft_pretrained_path = cfg.policy.pretrained_path
-        peft_config = PeftConfig.from_pretrained(peft_pretrained_path)
-
+        peft_config = PeftConfig.from_pretrained(cfg.policy.pretrained_path)
         policy = policy_class.from_pretrained(
             pretrained_name_or_path=peft_config.base_model_name_or_path, config=config
         )
-        policy = PeftModel.from_pretrained(policy, peft_pretrained_path, config=peft_config)
+        policy = PeftModel.from_pretrained(policy, cfg.policy.pretrained_path, config=peft_config)
     else:
         policy = policy_class.from_pretrained(cfg.policy.pretrained_path, config=config)
 
-    # Configure RTC
     policy.config.rtc_config = cfg.rtc
 
     if policy.name in RTC_NATIVE_POLICIES:
         policy.init_rtc_processor()
     elif policy.name in POLICIES_WITH_QUEUES:
-        # FM/Diffusion: RTC processor is initialized in __init__ when rtc_config is set
-        if hasattr(policy, 'rtc_processor') and policy.rtc_processor is None and cfg.rtc.enabled:
+        if hasattr(policy, "rtc_processor") and policy.rtc_processor is None and cfg.rtc.enabled:
             from lerobot.policies.rtc.modeling_rtc import RTCProcessor
+
             policy.rtc_processor = RTCProcessor(cfg.rtc)
         logger.info(f"Policy '{policy.name}' configured for async inference (RTC={cfg.rtc.enabled})")
     else:
         logger.warning(f"Policy '{policy.name}' may not fully support RTC. Proceeding anyway.")
 
-    policy = policy.to(cfg.device)
+    device = cfg.device or cfg.policy.device
+    policy = policy.to(get_safe_torch_device(device))
     policy.eval()
 
-    # Apply torch.compile to predict_action_chunk method if enabled
     if cfg.use_torch_compile:
         policy = _apply_torch_compile(policy, cfg)
 
-    # Create robot
-    logger.info(f"Initializing robot: {cfg.robot.type}")
-    robot = make_robot_from_config(cfg.robot)
-    robot.connect()
+    return policy
 
-    # Move to initial position if specified
-    initial_position = parse_initial_position(cfg.initial_position)
-    if initial_position is not None:
-        move_to_initial_position(
-            robot=robot,
-            target_position=initial_position,
-            duration_s=cfg.move_to_initial_time_s,
-            fps=int(cfg.fps),
-        )
-        time.sleep(0.5)
-        logger.info("Ready after moving to initial position")
 
-    robot_wrapper = RobotWrapper(robot)
-
-    # Create robot observation processor
-    robot_observation_processor = make_default_robot_observation_processor()
-    robot_action_processor = make_default_robot_action_processor()
-
-    # Create action queue for communication between threads
+@safe_stop_image_writer
+def _run_episodes(
+    robot_wrapper: RobotWrapper,
+    policy,
+    preprocessor,
+    postprocessor,
+    robot_action_processor,
+    robot_observation_processor,
+    dataset: LeRobotDataset,
+    cfg: RTCDemoConfig,
+    events: dict,
+):
     action_queue = ActionQueue(cfg.rtc)
+    episode_active = Event()
+    shutdown_event = Event()
 
-    # Start chunk requester thread
+    display_compressed_images = (
+        True
+        if (cfg.display_data and cfg.display_ip is not None and cfg.display_port is not None)
+        else cfg.display_compressed_images
+    )
+
     get_actions_thread = Thread(
         target=get_actions,
-        args=(policy, robot_wrapper, robot_observation_processor, action_queue, shutdown_event, cfg),
+        args=(
+            policy,
+            robot_wrapper,
+            robot_observation_processor,
+            preprocessor,
+            postprocessor,
+            action_queue,
+            shutdown_event,
+            episode_active,
+            cfg,
+        ),
         daemon=True,
         name="GetActions",
     )
-    get_actions_thread.start()
-    logger.info("Started get actions thread")
-
-    # Start action executor thread
     actor_thread = Thread(
         target=actor_control,
-        args=(robot_wrapper, robot_action_processor, action_queue, shutdown_event, cfg),
+        args=(
+            robot_wrapper,
+            robot_action_processor,
+            robot_observation_processor,
+            action_queue,
+            dataset,
+            cfg.dataset.single_task,
+            cfg.dataset.fps,
+            shutdown_event,
+            episode_active,
+            events,
+            cfg,
+            cfg.display_data,
+            display_compressed_images,
+        ),
         daemon=True,
         name="Actor",
     )
+    get_actions_thread.start()
     actor_thread.start()
-    logger.info("Started actor thread")
+    logger.info("RTC inference and execution threads started")
 
-    logger.info("Started stop by duration thread")
+    try:
+        with VideoEncodingManager(dataset):
+            recorded_episodes = 0
+            while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
+                log_say(f"Recording episode {dataset.num_episodes}", cfg.play_sounds)
+                logger.info(
+                    f"[MAIN] Starting episode {recorded_episodes + 1}/{cfg.dataset.num_episodes} "
+                    f"(duration={cfg.dataset.episode_time_s}s)"
+                )
 
-    # Main thread monitors for duration or shutdown
-    logger.info(f"Running demo for {cfg.duration} seconds...")
-    start_time = time.time()
+                policy.reset()
+                preprocessor.reset()
+                postprocessor.reset()
+                action_queue.clear()
 
-    while not shutdown_event.is_set() and (time.time() - start_time) < cfg.duration:
-        time.sleep(10)
+                episode_active.set()
+                episode_start = time.perf_counter()
 
-        # Log queue status periodically
-        if int(time.time() - start_time) % 5 == 0:
-            logger.info(f"[MAIN] Action queue size: {action_queue.qsize()}")
+                while (
+                    not shutdown_event.is_set()
+                    and not events["stop_recording"]
+                    and (time.perf_counter() - episode_start) < cfg.dataset.episode_time_s
+                ):
+                    if events["exit_early"] or not episode_active.is_set():
+                        events["exit_early"] = False
+                        break
+                    time.sleep(0.1)
 
-        if time.time() - start_time > cfg.duration:
-            break
+                episode_active.clear()
+                logger.info(f"[MAIN] Episode ended after {time.perf_counter() - episode_start:.1f}s")
 
-    logger.info("Demo duration reached or shutdown requested")
+                if events["rerecord_episode"]:
+                    log_say("Re-record episode", cfg.play_sounds)
+                    events["rerecord_episode"] = False
+                    events["exit_early"] = False
+                    dataset.clear_episode_buffer()
+                    continue
 
-    # Signal shutdown
-    shutdown_event.set()
+                dataset.save_episode()
+                recorded_episodes += 1
+                logger.info(f"[MAIN] Saved episode {recorded_episodes}/{cfg.dataset.num_episodes}")
 
-    # Wait for threads to finish
-    if get_actions_thread and get_actions_thread.is_alive():
-        logger.info("Waiting for chunk requester thread to finish...")
-        get_actions_thread.join()
+                if not events["stop_recording"] and recorded_episodes < cfg.dataset.num_episodes:
+                    log_say("Reset the environment", cfg.play_sounds)
+                    reset_start = time.perf_counter()
+                    while (time.perf_counter() - reset_start) < cfg.dataset.reset_time_s:
+                        if events["exit_early"] or events["stop_recording"]:
+                            events["exit_early"] = False
+                            break
+                        time.sleep(0.1)
+    finally:
+        logger.info("[MAIN] Stopping RTC threads...")
+        shutdown_event.set()
+        episode_active.clear()
 
-    if actor_thread and actor_thread.is_alive():
-        logger.info("Waiting for action executor thread to finish...")
-        actor_thread.join()
+        if get_actions_thread.is_alive():
+            get_actions_thread.join(timeout=3.0)
+        if actor_thread.is_alive():
+            actor_thread.join(timeout=3.0)
 
-    # Cleanup robot
-    if robot:
-        robot.disconnect()
-        logger.info("Robot disconnected")
 
-    logger.info("Cleanup completed")
+@parser.wrap()
+def demo_cli(cfg: RTCDemoConfig) -> LeRobotDataset:
+    init_logging()
+    logger.info(pformat(asdict(cfg)))
+
+    if cfg.display_data:
+        init_rerun(session_name="rtc_recording", ip=cfg.display_ip, port=cfg.display_port)
+
+    robot = make_robot_from_config(cfg.robot)
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+
+    dataset_features = combine_feature_dicts(
+        aggregate_pipeline_dataset_features(
+            pipeline=teleop_action_processor,
+            initial_features=create_initial_features(action=robot.action_features),
+            use_videos=cfg.dataset.video,
+        ),
+        aggregate_pipeline_dataset_features(
+            pipeline=robot_observation_processor,
+            initial_features=create_initial_features(observation=robot.observation_features),
+            use_videos=cfg.dataset.video,
+        ),
+    )
+
+    dataset: LeRobotDataset | None = None
+    listener = None
+    rollout_temp_root: Path | None = None
+
+    try:
+        if cfg.resume:
+            dataset = LeRobotDataset(
+                cfg.dataset.repo_id,
+                root=cfg.dataset.root,
+                batch_encoding_size=cfg.dataset.video_encoding_batch_size,
+                vcodec=cfg.dataset.vcodec,
+            )
+            if hasattr(robot, "cameras") and len(robot.cameras) > 0:
+                dataset.start_image_writer(
+                    num_processes=cfg.dataset.num_image_writer_processes,
+                    num_threads=cfg.dataset.num_image_writer_threads_per_camera * len(robot.cameras),
+                )
+            sanity_check_dataset_robot_compatibility(dataset, robot, cfg.dataset.fps, dataset_features)
+        else:
+            sanity_check_dataset_name(cfg.dataset.repo_id, cfg.policy)
+            dataset_root = cfg.dataset.root
+            if not cfg.dataset.save_rollout:
+                rollout_temp_root = Path(tempfile.mkdtemp(prefix="lerobot_rtc_rollout_"))
+                dataset_root = rollout_temp_root / "dataset"
+                logger.info(f"save_rollout=False: using temp dir {rollout_temp_root}")
+            dataset = LeRobotDataset.create(
+                cfg.dataset.repo_id,
+                cfg.dataset.fps,
+                root=dataset_root,
+                robot_type=robot.name,
+                features=dataset_features,
+                use_videos=cfg.dataset.video,
+                image_writer_processes=cfg.dataset.num_image_writer_processes,
+                image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(robot.cameras),
+                batch_encoding_size=cfg.dataset.video_encoding_batch_size,
+                vcodec=cfg.dataset.vcodec,
+            )
+
+        policy = _load_policy(cfg)
+
+        training_dataset_stats = None
+        if cfg.policy.pretrained_path:
+            policy_obs_features = _load_training_dataset_features_for_inference(
+                cfg.policy.pretrained_path,
+                training_dataset_root=cfg.policy_training_dataset_root,
+            )
+            if policy_obs_features is not None:
+                logger.info("Running feature alignment validation...")
+                _validate_inference_feature_alignment(
+                    policy=policy,
+                    robot_observation_features=dataset_features,
+                    training_observation_features=policy_obs_features,
+                )
+
+            training_dataset_stats = _load_training_dataset_stats_for_inference(
+                cfg.policy.pretrained_path,
+                training_dataset_root=cfg.policy_training_dataset_root,
+            )
+            if training_dataset_stats is not None:
+                logger.info("Loaded training dataset stats for normalisation")
+            else:
+                logger.warning(
+                    "Could not load training dataset stats – falling back to inference dataset stats. "
+                    "Specify --policy_training_dataset_root to avoid action offset errors."
+                )
+
+        stats_to_use = training_dataset_stats if training_dataset_stats is not None else dataset.meta.stats
+        preprocessor, postprocessor = make_pre_post_processors(
+            policy_cfg=cfg.policy,
+            pretrained_path=cfg.policy.pretrained_path,
+            dataset_stats=rename_stats(stats_to_use, cfg.dataset.rename_map),
+            preprocessor_overrides={
+                "device_processor": {"device": cfg.policy.device},
+                "rename_observations_processor": {"rename_map": cfg.dataset.rename_map},
+            },
+        )
+
+        if cfg.image_transforms.center_crop_to_square or cfg.image_transforms.resize_to is not None:
+            img_step = InferenceImageTransformProcessorStep(
+                center_crop_to_square=cfg.image_transforms.center_crop_to_square,
+                resize_to=cfg.image_transforms.resize_to,
+            )
+            preprocessor.steps.insert(0, img_step)
+            logger.info(
+                f"Added InferenceImageTransformProcessorStep: "
+                f"center_crop={cfg.image_transforms.center_crop_to_square}, "
+                f"resize_to={cfg.image_transforms.resize_to}"
+            )
+
+        logger.info(f"Using device: {policy.config.device}")
+
+        robot.connect()
+
+        initial_position = parse_initial_position(cfg.initial_position)
+        if initial_position is not None:
+            log_say("Moving to initial position", cfg.play_sounds)
+            move_to_initial_position(
+                robot=robot,
+                target_position=initial_position,
+                duration_s=cfg.move_to_initial_time_s,
+                fps=cfg.dataset.fps,
+            )
+            time.sleep(0.5)
+            log_say("Ready", cfg.play_sounds)
+
+        robot_wrapper = RobotWrapper(robot)
+        listener, events = init_keyboard_listener()
+
+        _run_episodes(
+            robot_wrapper=robot_wrapper,
+            policy=policy,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            robot_action_processor=robot_action_processor,
+            robot_observation_processor=robot_observation_processor,
+            dataset=dataset,
+            cfg=cfg,
+            events=events,
+        )
+    finally:
+        log_say("Stop recording", cfg.play_sounds, blocking=True)
+
+        if dataset:
+            dataset.finalize()
+
+        if robot.is_connected:
+            robot.disconnect()
+
+        if not is_headless() and listener:
+            listener.stop()
+
+        if cfg.dataset.push_to_hub and cfg.dataset.save_rollout:
+            dataset.push_to_hub(tags=cfg.dataset.tags, private=cfg.dataset.private)
+
+        if rollout_temp_root is not None and rollout_temp_root.exists():
+            logger.info(f"Deleting temp rollout directory: {rollout_temp_root}")
+            shutil.rmtree(rollout_temp_root, ignore_errors=True)
+
+        log_say("Exiting", cfg.play_sounds)
+
+    return dataset
+
+
+def main():
+    from lerobot.utils.import_utils import register_third_party_plugins
+
+    register_third_party_plugins()
+    demo_cli()
 
 
 if __name__ == "__main__":
-    demo_cli()
-    logging.info("RTC demo finished")
+    main()

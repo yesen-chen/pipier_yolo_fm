@@ -102,6 +102,13 @@ class ActionQueue:
         length = len(self.queue)
         return length - self.last_index <= 0
 
+    def clear(self) -> None:
+        """Reset the queue for a new episode."""
+        with self.lock:
+            self.queue = None
+            self.original_queue = None
+            self.last_index = 0
+
     def get_action_index(self) -> int:
         """Get the current action consumption index.
 
