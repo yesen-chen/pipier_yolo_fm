@@ -121,6 +121,7 @@ from lerobot.teleoperators import (  # noqa: F401
     make_teleoperator_from_config,
     omx_leader,
     openarm_leader,
+    piper_leader,
     piper_teach,
     reachy2_teleoperator,
     so_leader,

@@ -1,0 +1,139 @@
+""机器人连接""
+
+#设置比特率等：
+# 1. 看系统识别了几个 CAN 口
+ip -br link show type can
+
+# 2. 分别配置两个口（每次插拔 USB 后可能要重做）
+sudo ip link set can0 down
+sudo ip link set can0 type can bitrate 1000000
+sudo ip link set can0 up
+
+sudo ip link set can1 down
+sudo ip link set can1 type can bitrate 1000000
+sudo ip link set can1 up
+
+# 3. 确认都是 UP + 1Mbps
+ip -details link show can0
+ip -details link show can1
+
+# 4. 机械臂上电后，分别看有没有数据
+candump can0   # 终端1
+candump can1   # 终端2
+
+python test_bi_piper.py
+
+
+source .venv/bin/active
+lerobot-find-cameras
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=1280,height=720,pixelformat=H264
+
+# =====================================================================
+# 主从臂（Leader-Follower）遥操作 / 数据采集
+# ---------------------------------------------------------------------
+# 约定：can0 = leader（主臂，人手拖动），can1 = follower（从臂，位置控制）
+# 重要：
+#   - leader（can0）示教按键灯要【常亮】，这样主臂才柔顺、可被人拖动；
+#   - follower（can1）示教按键灯要【灭】，从臂接收 leader 关节角后做位置控制；
+#   - 首次跟随建议加 --robot.max_relative_target 限速，避免从臂从初始位姿猛跳到主臂位姿。
+# =====================================================================
+
+# 1) 实时遥操作（不录数据）：拖动主臂，从臂实时跟随
+lerobot-teleoperate \
+  --robot.type=piper \
+  --robot.can_name=can1 \
+  --robot.max_relative_target=0.1 \
+  --teleop.type=piper_leader \
+  --teleop.can_name=can0 \
+  --teleop.teach_mode=button \
+  --display_data=true
+
+# 2) 数据采集：相机接在 follower(can1) 上；动作来自 leader(can0)
+lerobot-collect \
+  --robot.type=piper \
+  --robot.can_name=can1 \
+  --robot.max_relative_target=0.1 \
+  --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }' \
+  --teleop.type=piper_leader \
+  --teleop.can_name=can0 \
+  --teleop.teach_mode=button \
+  --dataset.repo_id=zhang/piper_leader_follower \
+  --dataset.num_episodes=10 \
+  --dataset.single_task="pick_and_place" \
+  --dataset.push_to_hub=false \
+  --display_data=true
+
+# 3) 回放：只动 follower(can1)，回放时从臂示教键要【灭】
+lerobot-replay \
+  --robot.type=piper \
+  --robot.can_name=can1 \
+  --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }' \
+  --dataset.repo_id=zhang/piper_leader_follower \
+  --dataset.episode=0
+
+# =====================================================================
+# 单臂自示教采集（同一条臂既拖动又记录，teleop 与 robot 同一个 can）
+# =====================================================================
+#piper数据采集的时候要注意一定要按钮是常亮的
+#在replay数据的时候按钮一定要是灭的
+
+python -m lerobot.scripts.lerobot_collect \
+  --robot.type=piper \
+  --robot.can_name=can0 \
+  --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }' \
+  --teleop.type=piper_teach \
+  --teleop.can_name=can0 \
+  --teleop.teach_mode=button \
+  --dataset.repo_id=zhang/piper_pick_place \
+  --dataset.num_episodes=10 \
+  --dataset.single_task="pick_and_place" \
+  --dataset.push_to_hub=false \
+  --display_data=true
+
+python -m lerobot.scripts.lerobot_collect   --robot.type=piper   --robot.can_name=can0   --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }'   --teleop.type=piper_teach   --teleop.can_name=can0   --teleop.teach_mode=button   --dataset.repo_id=0512/locate_25ep_level1   --dataset.num_episodes=25   --dataset.single_task="locate"   --dataset.push_to_hub=false   --display_data=true
+
+python -m lerobot.scripts.lerobot_edit_dataset   --repo_id 0512/locate_75ep_merged   --operation.type merge   --operation.repo_ids "['0512/locate_25ep_bright','0512/locate_25ep_level1','0512/locate_25ep_level2']"
+
+
+lerobot-replay \
+  --robot.type=piper \
+  --robot.can_name=can0 \
+  --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }' \
+  --dataset.repo_id=zhang/piper_pick_place_1642 \
+  --dataset.episode=0
+
+lerobot-dataset-viz     --repo-id 0512/locate_25ep_bright     --episode-index 0     --display-compressed-images False     --video-backend pyav     --num-workers 0
+
+
+lerobot-train     --dataset.repo_id=0502/pick_pingu_1432     --policy.type=flow_matching     --steps=100000     --batch_size=64     --eval_freq=10000     --save_freq=10000     --dataset.image_transforms.enable=false     --dataset.image_transforms.resize_to=[224,224]     --policy.device=cuda     --policy.use_amp=true     --policy.push_to_hub=false     --policy.pretrained_backbone_weights=ResNet18_Weights.IMAGENET1K_V1     --policy.use_group_norm=false     --policy.backbone_lr_scale=0.1     --wandb.enable=true     --wandb.project=pick_pingu_fm
+
+
+python -m lerobot.scripts.lerobot_infer     --robot.type=piper     --robot.can_name=can0     --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video1", width: 1280, height: 720, fps: 30} }'     --policy.path=/home/why/cys/lerobot/outputs/train/2026-05-02/15-13-02_flow_matching/checkpoints/050000/pretrained_model     --dataset.repo_id=0502/eval_pick_pingu_2028     --dataset.num_episodes=10     --dataset.single_task=pick_place     --dataset.push_to_hub=false     --dataset.episode_time_s=100000     --image_transforms.resize_to=[224,224]     --display_data=true --policy.num_inference_steps=10 --policy.num_inference_steps=10  --policy.solver_type=dopri5 
+
+
+# ===== wrist 相机视角校准 =====
+# 思路：在固定关节位处拍参考图；之后想验证相机角度有没有变，再走到该关节位、把当前帧
+# 与参考图做配准（ECC/ORB），输出 dx/dy/rot/scale 和 PASS/WARN/FAIL，并提供 overlay 可视化。
+# 注意：record 与 verify 必须使用完全相同的 --robot.cameras 配置（分辨率/旋转/色彩模式），
+# 否则脚本会主动拒绝执行。脚本会强制等到关节静止再抓帧。
+
+# 1) 录制参考（首次或重装相机后做一次）：示教模式拖到目标观察位 -> 回车 -> 自动锁位 -> 抓 N 帧中位数 -> 落盘到 outputs/wrist_calib/<name>/
+python -m lerobot.scripts.lerobot_wrist_calib record \
+  --name=v1 \
+  --robot.type=piper --robot.can_name=can0 \
+  --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1280, height: 720, fps: 30} }' \
+  --camera_key=wrist \
+  --avg_frames=10 --settle_eps=0.002 --settle_window=10
+
+# 2) 校验：自动走到记录关节位 -> 实时窗口显示参考/当前/差异三联屏 + HUD（dx/dy/rot/scale/score/PASS-WARN-FAIL）
+#    快捷键: q 退出 | s 保存当前帧+视图+指标到 diagnostics/ | e 切 alpha/edge overlay | b 切 ecc/orb backend | m 切 ECC 运动模型
+python -m lerobot.scripts.lerobot_wrist_calib verify \
+  --name=v1 \
+  --robot.type=piper --robot.can_name=can0 \
+  --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video0", width: 1920, height: 1080, fps: 30} }' \
+  --camera_key=wrist \
+  --backend=ecc --ecc_motion=euclidean
+  
+  #RTC inference
+  python examples/rtc/eval_with_real_robot.py   --robot.type=piper   --robot.can_name=can0   --robot.cameras='{ wrist: {type: opencv, index_or_path: "/dev/video1", width: 1280, height: 720, fps: 30} }'   --policy.path=/home/why/cys/lerobot/outputs/train/2026-06-01/23-43-19_flow_matching/checkpoints/200000/pretrained_model   --policy.device=cuda   --policy.num_inference_steps=25   --policy.solver_type=dopri5   --policy.n_action_steps=64   --rtc.enabled=true   --rtc.execution_horizon=32   --rtc.max_guidance_weight=100.0   --action_queue_size_to_get_new_actions=40   --dataset.repo_id=0528/eval_pick_pingu_rtc   --dataset.num_episodes=10   --dataset.single_task=pick_place   --dataset.push_to_hub=false   --dataset.episode_time_s=100000   --dataset.fps=30   --image_transforms.resize_to=[224,224]   --display_data=true
+

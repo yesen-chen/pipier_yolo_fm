@@ -142,9 +142,45 @@ class PiperRobot(Robot):
         if not self._is_connected:
             raise DeviceNotConnectedError("Piper 未连接")
 
-        target = [float(action[f"{m}.pos"]) for m in MOTOR_NAMES]
+        goal_pos = {m: float(action[f"{m}.pos"]) for m in MOTOR_NAMES}
+
+        if self.config.max_relative_target is not None:
+            present_pos = self._read_positions()
+            goal_pos = self._clamp_relative_target(goal_pos, present_pos)
+
+        target = [goal_pos[m] for m in MOTOR_NAMES]
         self.bus.write(target)
-        return action
+        return {f"{m}.pos": goal_pos[m] for m in MOTOR_NAMES}
+
+    def _read_positions(self) -> dict[str, float]:
+        """读取当前关节/夹爪位置，单位与 action 一致（关节弧度、夹爪米）。"""
+        raw = self.bus.read()
+        present = {j: raw[j] / JOINT_FACTOR for j in MOTOR_NAMES if j != "gripper"}
+        present["gripper"] = raw["gripper"] / GRIPPER_FACTOR
+        return present
+
+    def _clamp_relative_target(
+        self, goal_pos: dict[str, float], present_pos: dict[str, float]
+    ) -> dict[str, float]:
+        """把每个关节相对当前位置的目标增量限制在 max_relative_target 内。"""
+        cap = self.config.max_relative_target
+        if isinstance(cap, dict):
+            diff_cap = cap
+        else:
+            diff_cap = {m: float(cap) for m in goal_pos}
+
+        safe_goal: dict[str, float] = {}
+        for m, g in goal_pos.items():
+            if m not in diff_cap or m not in present_pos:
+                safe_goal[m] = g
+                continue
+            p = present_pos[m]
+            max_diff = abs(diff_cap[m])
+            diff = g - p
+            diff = min(diff, max_diff)
+            diff = max(diff, -max_diff)
+            safe_goal[m] = p + diff
+        return safe_goal
 
     # ------------------------------------------------------------------
     # disconnect
